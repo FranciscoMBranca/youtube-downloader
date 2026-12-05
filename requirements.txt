@@ -1,0 +1,4 @@
+customtkinter>=5.2
+Pillow>=10
+yt-dlp[default]
+pyinstaller>=6
