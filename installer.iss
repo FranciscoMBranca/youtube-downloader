@@ -2,7 +2,7 @@
   #define AppVersion "1.0"
 #endif
 
-﻿[Setup]
+[Setup]
 AppName=YT Downloader
 AppVersion={#AppVersion}
 AppPublisher=Francisco Brança
