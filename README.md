@@ -44,3 +44,20 @@ Notas:
 | `installer.iss` | Script do instalador (Inno Setup) |
 | `scripts/setup_bin.ps1` | Copia `ffmpeg.exe` e `aria2c.exe` para `bin` |
 | `scripts/build.ps1` | PyInstaller + instalador |
+
+## Download
+
+Instalador para Windows: [Releases](https://github.com/FranciscoMBranca/youtube-downloader/releases/latest)
+(ou direto: `https://github.com/FranciscoMBranca/youtube-downloader/releases/latest/download/YT_Downloader_Setup.exe`).
+
+## Releases automáticas (GitHub Actions)
+
+O workflow `.github/workflows/release.yml` compila o app, gera o instalador e publica a release:
+
+```powershell
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+Também pode correr manualmente em **Actions → Release → Run workflow** (por defeito só gera o instalador
+como artefacto, sem publicar; marque «publish» para criar a release).

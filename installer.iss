@@ -1,6 +1,10 @@
+#ifndef AppVersion
+  #define AppVersion "1.0"
+#endif
+
 ﻿[Setup]
 AppName=YT Downloader
-AppVersion=1.0
+AppVersion={#AppVersion}
 AppPublisher=Francisco Brança
 AppPublisherURL=https://wa.me/244927505115
 DefaultDirName={autopf}\YT Downloader

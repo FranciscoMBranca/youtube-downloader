@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão (ex: 1.0.1)"
+        required: true
+        default: "0.0.0-teste"
+      publish:
+        description: "Publicar como release no GitHub?"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      FFMPEG_VERSION: "9.0.2"
+      ARIA2_VERSION: "1.37.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Definir versão
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") { $v = "${{ github.ref_name }}".TrimStart("v") } else { $v = "${{ inputs.version }}" }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "Versão: $v"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependências Python
+        run: pip install -r requirements.txt
+
+      - name: Obter ffmpeg e aria2c (pasta bin)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin, tmp | Out-Null
+          $ff = "https://github.com/GyanD/codexffmpeg/releases/download/$env:FFMPEG_VERSION/ffmpeg-$env:FFMPEG_VERSION-essentials_build.zip"
+          Invoke-WebRequest $ff -OutFile tmp\ffmpeg.zip
+          Expand-Archive tmp\ffmpeg.zip tmp\ffmpeg
+          Copy-Item (Get-ChildItem tmp\ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName bin\ffmpeg.exe
+          $ar = "https://github.com/aria2/aria2/releases/download/release-$env:ARIA2_VERSION/aria2-$env:ARIA2_VERSION-win-64bit-build1.zip"
+          Invoke-WebRequest $ar -OutFile tmp\aria2.zip
+          Expand-Archive tmp\aria2.zip tmp\aria2
+          Copy-Item (Get-ChildItem tmp\aria2 -Recurse -Filter aria2c.exe | Select-Object -First 1).FullName bin\aria2c.exe
+          Get-ChildItem bin | Select-Object Name, Length
+
+      - name: Gerar o app (PyInstaller)
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name "YT Downloader" `
+            --icon app.ico --add-data "app.ico;." `
+            --collect-all customtkinter --collect-all yt_dlp --collect-all yt_dlp_ejs `
+            --hidden-import Cryptodome --hidden-import mutagen --hidden-import brotli --hidden-import websockets `
+            --exclude-module numpy --exclude-module matplotlib --exclude-module pandas --exclude-module scipy `
+            yt_downloader.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller falhou" }
+          Copy-Item bin "dist\YT Downloader\bin" -Recurse
+
+      - name: Autoteste do pacote
+        shell: pwsh
+        run: |
+          $exe = "dist\YT Downloader\YT Downloader.exe"
+          Start-Process $exe -ArgumentList "--selftest","https://www.youtube.com/watch?v=jNQXAC9IVRw" -Wait
+          $f = "$env:APPDATA\YTDownloader\selftest.txt"
+          if (-not (Test-Path $f)) { throw "O app não arrancou (sem selftest.txt)" }
+          Get-Content $f
+          if ((Get-Content $f -Raw) -match "NAO ENCONTRADO") { throw "Faltam ferramentas no pacote" }
+          if ((Get-Content $f -Raw) -notmatch "yt-dlp ") { throw "Motor yt-dlp não carregou" }
+
+      - name: Compilar o instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc /Q "/DAppVersion=$env:VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou" }
+          Get-ChildItem installer | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YT_Downloader_Setup
+          path: installer/YT_Downloader_Setup.exe
+
+      - name: Publicar release
+        if: github.event_name == 'push' || inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag installer/YT_Downloader_Setup.exe --clobber
+          } else {
+            gh release create $tag installer/YT_Downloader_Setup.exe --title "YT Downloader $env:VERSION" --generate-notes
+          }
