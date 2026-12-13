@@ -6,7 +6,7 @@
 AppName=YT Downloader
 AppVersion={#AppVersion}
 AppPublisher=Francisco Brança
-AppPublisherURL=https://wa.me/244927505115
+AppPublisherURL=https://github.com/FranciscoMBranca
 DefaultDirName={autopf}\YT Downloader
 DefaultGroupName=YT Downloader
 PrivilegesRequired=lowest

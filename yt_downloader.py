@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.request
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 
 # Em modo janela (sem consola) stdout/stderr são None: protege antes de importar libs
@@ -36,6 +37,7 @@ except Exception:
     raise
 
 APP_NAME = "YT Downloader"
+AUTHOR_URL = "https://github.com/FranciscoMBranca"
 IS_WIN = os.name == "nt"
 NOWIN = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 if getattr(sys, "frozen", False):
@@ -312,8 +314,13 @@ class App(ctk.CTk):
                               command=lambda k=key: self._show(k))
             b.pack(fill="x", padx=12, pady=2)
             self.nav[key] = b
-        self._label(sb, "Criado por Francisco Brança\nWhatsApp 927505115", 10, DIM, justify="left",
-                    anchor="w").pack(side="bottom", anchor="w", padx=22, pady=(0, 10))
+        # assinatura: o nome é um link para o GitHub do autor
+        author = self._label(sb, "Francisco Brança  ↗", 13, TEXT, bold=True, anchor="w", cursor="hand2")
+        author.pack(side="bottom", anchor="w", padx=22, pady=(0, 18))
+        self._label(sb, "Criado por", 10, DIM, anchor="w", height=16).pack(side="bottom", anchor="w", padx=22)
+        author.bind("<Button-1>", lambda e: webbrowser.open(AUTHOR_URL))
+        author.bind("<Enter>", lambda e: author.configure(text_color=ACCENT))
+        author.bind("<Leave>", lambda e: author.configure(text_color=TEXT))
 
         self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         self.main.grid(row=0, column=1, sticky="nsew")

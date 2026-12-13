@@ -9,7 +9,7 @@ App desktop (Windows) para baixar vídeos, áudio e playlists do YouTube em alta
 - Interface moderna em CustomTkinter
 - Tudo incluído: `yt-dlp` (embutido), `ffmpeg` e `aria2c` (pasta `bin`)
 
-Criado por **Francisco Brança** · WhatsApp 927505115
+Criado por [**Francisco Brança**](https://github.com/FranciscoMBranca)
 
 ## Executar a partir do código
 
