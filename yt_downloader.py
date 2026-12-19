@@ -10,11 +10,13 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +49,7 @@ else:
     HERE = BUNDLE = os.path.dirname(os.path.abspath(__file__))
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "YTDownloader")
 CFG_FILE = os.path.join(CFG_DIR, "config.json")
+QUEUE_FILE = os.path.join(CFG_DIR, "queue.json")
 ENGINE_ZIP = os.path.join(CFG_DIR, "yt-dlp.zip")
 ENGINE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
 
@@ -78,18 +81,20 @@ FONT = "Segoe UI"
 def load_cfg():
     try:
         with open(CFG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict):
+        raise ValueError("O ficheiro de definições não contém um objeto JSON.")
+    return data
 
 
 def save_cfg(cfg):
-    try:
-        os.makedirs(CFG_DIR, exist_ok=True)
-        with open(CFG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = CFG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CFG_FILE)
 
 
 def find_tool(name):
@@ -100,6 +105,35 @@ def find_tool(name):
             if os.path.isfile(p):
                 return p
     return shutil.which(name) or ""
+
+
+def js_runtimes():
+    """Runtimes JavaScript para o yt-dlp. O Deno incluído na pasta «bin» tem prioridade."""
+    deno = "deno.exe" if IS_WIN else "deno"
+    for base in (HERE, BUNDLE):
+        p = os.path.join(base, "bin", deno)
+        if os.path.isfile(p):
+            return [("deno", f"deno:{p}")]
+    return [(n, n) for n in ("deno", "node", "bun") if shutil.which(n)]
+
+
+def load_queue():
+    try:
+        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, list):
+        raise ValueError("O ficheiro da fila não contém uma lista JSON.")
+    return data
+
+
+def save_queue(items):
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = QUEUE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False)
+    os.replace(tmp, QUEUE_FILE)
 
 
 def is_playlist_url(url):
@@ -147,6 +181,15 @@ def fmt_views(n):
     return f"{n} visualizações"
 
 
+def weighted_progress(files, expected_count):
+    downloaded = sum(done for done, _ in files.values())
+    sizes = [size for _, size in files.values()]
+    if len(files) < expected_count or not sizes or any(size is None or size <= 0 for size in sizes):
+        return None, downloaded, None
+    total = sum(sizes)
+    return min(downloaded / total, 1.0), downloaded, total
+
+
 def short(s, n):
     s = s or ""
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -154,6 +197,32 @@ def short(s, n):
 
 def safe_name(s):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", s or "Playlist").strip(" .")[:80] or "Playlist"
+
+
+def video_key(url, video_id=None, extractor=None):
+    source = (extractor or "").casefold()
+    if "youtube" in source:
+        source = "youtube"
+    if video_id:
+        return f"{source}:{video_id}" if source else str(video_id)
+
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    is_youtube = host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+    if is_youtube:
+        video_id = parse_qs(parsed.query).get("v", [None])[0]
+        if not video_id:
+            parts = [part for part in parsed.path.split("/") if part]
+            if host == "youtu.be" and parts:
+                video_id = parts[0]
+            elif len(parts) > 1 and parts[0] in ("embed", "live", "shorts"):
+                video_id = parts[1]
+        if video_id:
+            return f"youtube:{video_id}"
+
+    return f"{host}{parsed.path.rstrip('/')}?{parsed.query}"
 
 
 def fetch_bytes(url, timeout=15):
@@ -165,15 +234,17 @@ def fetch_bytes(url, timeout=15):
 class Task:
     _n = 0
 
-    def __init__(self, url, title, args, args_fb, outdir, thumb_key=None):
+    def __init__(self, spec, args, args_fb):
         Task._n += 1
         self.id = Task._n
-        self.url, self.title = url, title
+        self.spec = spec           # o que é preciso para recriar a tarefa noutra sessão
+        self.url, self.title = spec["url"], spec["title"]
         self.args, self.args_fb = args, args_fb
-        self.outdir = outdir
-        self.thumb_key = thumb_key
+        self.outdir = spec["outdir"]
+        self.thumb_key = spec.get("thumb_key")
         self.state = "queued"      # queued | running | done | error | cancelled
         self.cancel = False
+        self.progress_attempt = 0
         self.err = ""
         self.row = None
 
@@ -200,41 +271,71 @@ class TaskRow:
         self.status.grid(row=1, column=1, sticky="ew")
         self.bar = ctk.CTkProgressBar(f, height=6, progress_color=ACCENT, fg_color=FIELD)
         self.bar.set(0)
+        self._bar_animating = False
         self.bar.grid(row=2, column=1, sticky="ew", pady=(4, 12), padx=(0, 12))
         self.bar.grid_remove()          # a barra só aparece quando o download começa
-        self.btn = ctk.CTkButton(f, text="✕", width=34, height=34, corner_radius=10, fg_color=FIELD,
-                                 hover_color=FIELD_H, text_color=MUTED, command=self._act)
-        self.btn.grid(row=0, column=2, rowspan=3, padx=12)
+        actions = ctk.CTkFrame(f, fg_color="transparent")
+        actions.grid(row=0, column=2, rowspan=3, padx=12)
+        self.btn = ctk.CTkButton(actions, text="Cancelar", width=104, height=30, corner_radius=9,
+                                 fg_color=FIELD, hover_color=FIELD_H, text_color=MUTED, command=self._act)
+        self.btn.pack()
+        self.details_btn = ctk.CTkButton(actions, text="Ver detalhes", width=104, height=26, corner_radius=8,
+                                         fg_color="transparent", hover_color=FIELD_H, text_color=MUTED,
+                                         command=self._details)
 
     def _act(self):
         t = self.task
         if t.state in ("queued", "running"):
-            t.cancel = True
-            if t.state == "queued":
-                self.app.msgq.put(("tstate", t.id, "cancelled", "Cancelado"))
+            self.app.cancel_task(t)
         elif t.state == "done":
             self.app.reveal(t)
+        elif t.state == "error":
+            self.app.retry_task(t)
         else:
             self.app.remove_task(t)
+
+    def _details(self):
+        messagebox.showerror("Falha no download", f"{self.task.title}\n\n{self.task.err or 'O motor não forneceu detalhes.'}")
 
     def set(self, state, text=None, frac=None):
         t = self.task
         t.state = state
+        self.btn.configure(state="normal")
         if text is not None:
             self.status.configure(text=text, text_color=ACCENT if state == "error" else
                                   (OK if state == "done" else MUTED))
         if state == "running":
-            if frac is not None:
-                if not self.bar.winfo_ismapped():
-                    self.bar.grid()
+            self.details_btn.pack_forget()
+            self.btn.configure(text="Cancelar")
+            if not self.bar.winfo_ismapped():
+                self.bar.grid()
+            if frac is None:
+                if not self._bar_animating:
+                    self.bar.start()
+                    self._bar_animating = True
+            else:
+                if self._bar_animating:
+                    self.bar.stop()
+                    self._bar_animating = False
                 self.bar.set(frac)
-            self.btn.configure(text="✕")
+        elif state in ("queued", "done", "error", "cancelled"):
+            if self._bar_animating:
+                self.bar.stop()
+                self._bar_animating = False
+            self.bar.grid_remove()
+            self.bar.set(0)
+        if state == "queued":
+            self.details_btn.pack_forget()
+            self.btn.configure(text="Cancelar")
         elif state == "done":
-            self.bar.grid_remove()
-            self.btn.configure(text="📂")
-        elif state in ("error", "cancelled"):
-            self.bar.grid_remove()
-            self.btn.configure(text="🗑")
+            self.details_btn.pack_forget()
+            self.btn.configure(text="Abrir pasta")
+        elif state == "error":
+            self.btn.configure(text="Tentar de novo")
+            self.details_btn.pack(pady=(4, 0))
+        elif state == "cancelled":
+            self.details_btn.pack_forget()
+            self.btn.configure(text="Remover")
 
 
 # --------------------------------------------------------------------------- #
@@ -251,7 +352,13 @@ class App(ctk.CTk):
         if IS_WIN and os.path.isfile(ico):
             self.after(250, lambda: self.iconbitmap(ico))
 
-        self.cfg = load_cfg()
+        self._startup_warnings = []
+        self._storage_error_shown = False
+        try:
+            self.cfg = load_cfg()
+        except (OSError, ValueError) as e:
+            self.cfg = {}
+            self._startup_warnings.append(f"Não foi possível carregar as definições: {e}")
         bindir = os.path.join(HERE, "bin")
         if os.path.isdir(bindir):
             os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
@@ -272,6 +379,9 @@ class App(ctk.CTk):
 
         self._build()
         self._show("new")
+        self._restore_queue()
+        if self._startup_warnings:
+            self.msg.configure(text="  ·  ".join(self._startup_warnings), text_color=ACCENT)
         self.after(60, self._poll)
         threading.Thread(target=self._load_engine, daemon=True).start()
 
@@ -476,7 +586,7 @@ class App(ctk.CTk):
         self.v_meta = ctk.BooleanVar(value=self.cfg.get("meta", False))
         sw = ctk.CTkFrame(c, fg_color="transparent")
         sw.pack(fill="x", padx=18, pady=(0, 16))
-        self._switch(sw, "Saltar vídeos de playlist já baixados", self.v_archive).grid(row=0, column=0, sticky="w", pady=5)
+        self._switch(sw, "Saltar vídeos já descarregados", self.v_archive).grid(row=0, column=0, sticky="w", pady=5)
         self._switch(sw, "Legendas (pt, en)", self.v_subs).grid(row=0, column=1, sticky="w", padx=40, pady=5)
         self._switch(sw, "Miniatura no ficheiro", self.v_thumb).grid(row=1, column=0, sticky="w", pady=5)
         self._switch(sw, "Metadados e capítulos", self.v_meta).grid(row=1, column=1, sticky="w", padx=40, pady=5)
@@ -530,7 +640,23 @@ class App(ctk.CTk):
             c.update(vquality=self.quality.get(), vformat=self.fmt.get())
         else:
             c.update(aquality=self.quality.get(), aformat=self.fmt.get())
-        save_cfg(c)
+        try:
+            save_cfg(c)
+        except (OSError, TypeError, ValueError) as e:
+            self._report_storage_error("guardar as definições", e)
+            return False
+        self._storage_error_shown = False
+        return True
+
+    def _report_storage_error(self, action, error):
+        if self._storage_error_shown:
+            return
+        messagebox.showerror(
+            APP_NAME,
+            f"Não foi possível {action}.\n\n{error}\n\n"
+            "Verifique as permissões e o espaço disponível no disco."
+        )
+        self._storage_error_shown = True
 
     def _mode_changed(self, initial=False):
         if self.mode.get() == "Vídeo":
@@ -563,9 +689,6 @@ class App(ctk.CTk):
             self.msgq.put(("engine", yt_dlp.version.__version__))
         except Exception as e:
             self.msgq.put(("engine_err", str(e)))
-
-    def _js_runtimes(self):
-        return [n for n in ("deno", "node", "bun") if shutil.which(n)]
 
     def _update_engine(self):
         self.eng_info.configure(text="A descarregar a versão mais recente do yt-dlp…")
@@ -622,6 +745,7 @@ class App(ctk.CTk):
                 if not d:
                     raise RuntimeError("conteúdo indisponível ou privado")
                 res = {"url": url, "title": d.get("title") or "Sem título",
+                       "video_id": d.get("id"), "extractor": d.get("extractor_key") or d.get("extractor"),
                        "uploader": d.get("uploader") or d.get("channel") or "",
                        "dur": d.get("duration"), "views": d.get("view_count"), "thumb": d.get("thumbnail")}
                 if d.get("_type") == "playlist":
@@ -634,7 +758,8 @@ class App(ctk.CTk):
                         if vid and not (u or "").startswith("http"):
                             u = f"https://www.youtube.com/watch?v={vid}"
                         ents.append({"id": vid, "title": e.get("title") or "?", "dur": e.get("duration"),
-                                     "url": u, "thumb": (f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if vid else None)})
+                                     "url": u, "extractor": e.get("ie_key") or e.get("extractor_key") or res["extractor"],
+                                     "thumb": (f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if vid else None)})
                     res.update(is_pl=True, entries=ents)
                     if ents and not res["thumb"]:
                         res["thumb"] = ents[0]["thumb"]
@@ -766,13 +891,13 @@ class App(ctk.CTk):
         b = self.cookies.get() if hasattr(self, "cookies") else "Nenhum"
         if b and b != "Nenhum":
             a += ["--cookies-from-browser", b]
-        for r in self._js_runtimes():
-            a += ["--js-runtimes", r]
+        for _, runtime in js_runtimes():
+            a += ["--js-runtimes", runtime]
         return a
 
     _port = 16800
 
-    def build_args(self, snap, outdir, tmpl, archive, fast):
+    def build_args(self, snap, outdir, tmpl, archive, fast, base):
         video, fmt, q = snap["video"], snap["fmt"], snap["quality"]
         a = ["-i", "-P", outdir, "--windows-filenames", "--retries", "10", "--fragment-retries", "10",
              "--no-mtime", "--no-playlist", "-o", tmpl, "--socket-timeout", "25"]
@@ -784,11 +909,12 @@ class App(ctk.CTk):
             App._port += 1
             a += ["--downloader", "https:aria2c", "--downloader", "http:aria2c", "--downloader-args",
                   f"aria2c:-x{conns} -s{conns} --enable-rpc=true --rpc-listen-port={App._port} "
-                  f"--rpc-listen-all=false"]
+                  f"--rpc-listen-all=false --rpc-secret={secrets.token_hex(16)} "
+                  f"--stop-with-process={os.getpid()}"]
         else:
             a += ["-N", "8", "--http-chunk-size", "10M"]
         if archive:
-            a += ["--download-archive", os.path.join(self.outdir, "arquivo_baixados.txt")]
+            a += ["--download-archive", os.path.join(base, "arquivo_baixados.txt")]
         if snap["limit"]:
             a += ["--limit-rate", snap["limit"]]
         if video:
@@ -836,6 +962,20 @@ class App(ctk.CTk):
                 "conns": int(self.conns.get()), "limit": self.limit.get().strip(), "subs": self.v_subs.get(),
                 "thumb": self.v_thumb.get(), "meta": self.v_meta.get()}
         new = []
+        known = {
+            video_key(t.url, t.spec.get("video_id"), t.spec.get("extractor"))
+            for t in self.tasks if t.state != "cancelled"
+        }
+        duplicates = 0
+
+        def append_if_new(spec):
+            key = video_key(spec["url"], spec.get("video_id"), spec.get("extractor"))
+            if key in known:
+                return False
+            known.add(key)
+            new.append(self._make_task(spec))
+            return True
+
         if r["is_pl"]:
             folder = os.path.join(self.outdir, safe_name(r["title"]))
             os.makedirs(folder, exist_ok=True)
@@ -844,23 +984,100 @@ class App(ctk.CTk):
                 if not v.get() or not e.get("url"):
                     continue
                 tmpl = f"{i + 1:03d} - %(title)s.%(ext)s"
-                new.append(Task(e["url"], e["title"], self.build_args(snap, folder, tmpl, arch, True),
-                                self.build_args(snap, folder, tmpl, arch, False), folder, e["id"] or f"e{i}"))
+                if not append_if_new({
+                    "url": e["url"], "title": e["title"], "outdir": folder, "base": self.outdir,
+                    "tmpl": tmpl, "archive": arch, "snap": snap,
+                    "video_id": e.get("id"), "extractor": e.get("extractor") or r.get("extractor"),
+                    "thumb_key": e["id"] or f"e{i}", "thumb_url": e.get("thumb")}):
+                    duplicates += 1
         else:
-            tmpl = "%(title)s [%(id)s].%(ext)s"
-            new.append(Task(r["url"], r["title"], self.build_args(snap, self.outdir, tmpl, False, True),
-                            self.build_args(snap, self.outdir, tmpl, False, False), self.outdir, r["url"]))
+            if not append_if_new({
+                "url": r["url"], "title": r["title"], "outdir": self.outdir, "base": self.outdir,
+                "tmpl": "%(title)s [%(id)s].%(ext)s", "archive": self.v_archive.get(), "snap": snap,
+                "video_id": r.get("video_id"), "extractor": r.get("extractor"),
+                "thumb_key": r["url"], "thumb_url": r.get("thumb")}):
+                duplicates += 1
         if not new:
+            message = ("Todos os vídeos selecionados já constam na fila de downloads."
+                       if r["is_pl"] else "Este vídeo já consta na fila de downloads.")
+            self.msg.configure(text=message,
+                               text_color=MUTED)
             return
         self.empty.pack_forget()
         self.tasks += new
         for t in new:
             t.row = TaskRow(self, self.dl_list, t)
         self._badge()
-        self.msg.configure(text=f"✔ {len(new)} download{'s' if len(new) > 1 else ''} adicionado{'s' if len(new) > 1 else ''}.",
-                           text_color=OK)
+        text = f"✔ {len(new)} download{'s' if len(new) > 1 else ''} adicionado{'s' if len(new) > 1 else ''}."
+        if duplicates:
+            text += f" {duplicates} duplicado(s) ignorado(s)."
+        self.msg.configure(text=text, text_color=OK)
+        self._save_queue()
         self._show("dl")
         self._pump()
+
+    def _make_task(self, spec):
+        build = [self.build_args(spec["snap"], spec["outdir"], spec["tmpl"], spec["archive"], fast,
+                                 spec["base"]) for fast in (True, False)]
+        return Task(spec, *build)
+
+    def _save_queue(self):
+        try:
+            save_queue([{"spec": t.spec, "err": t.err,
+                         "state": "queued" if t.state == "running" else t.state}
+                        for t in self.tasks[-500:]])
+        except (OSError, TypeError, ValueError) as e:
+            self._report_storage_error("guardar a fila de downloads", e)
+            return False
+        self._storage_error_shown = False
+        return True
+
+    def _restore_queue(self):
+        """Repõe a lista da sessão anterior; o que não terminou volta para a fila."""
+        texts = {"done": "✔ Concluído", "cancelled": "Cancelado"}
+        try:
+            saved = load_queue()
+        except (OSError, ValueError) as e:
+            self._startup_warnings.append(f"Não foi possível recuperar a fila: {e}")
+            self.msg.configure(text="  ·  ".join(self._startup_warnings), text_color=ACCENT)
+            return
+        invalid, duplicates = 0, 0
+        known = set()
+        for item in saved:
+            try:
+                spec = item["spec"]
+                state = item.get("state", "queued")
+                key = video_key(spec["url"], spec.get("video_id"), spec.get("extractor"))
+                if state != "cancelled":
+                    if key in known:
+                        duplicates += 1
+                        continue
+                    known.add(key)
+                t = self._make_task(spec)
+                t.err = item.get("err", "")
+                t.row = TaskRow(self, self.dl_list, t)
+                if state in ("done", "cancelled", "error"):
+                    t.row.set(state, texts.get(state) or "Erro: " + short(t.err or "falha no download", 90))
+                else:
+                    t.row.set("queued", "Na fila (retomado)")
+                self.tasks.append(t)
+                url = t.spec.get("thumb_url")
+                if url:
+                    self._load_thumb(url, t.thumb_key, (96, 54), t.row.img)
+            except Exception:
+                invalid += 1
+        if invalid:
+            self._startup_warnings.append(f"{invalid} item(ns) inválido(s) foram ignorados na fila.")
+        if duplicates:
+            self._startup_warnings.append(f"{duplicates} download(s) duplicado(s) foram removidos da fila.")
+        if invalid or duplicates:
+            self.msg.configure(text="  ·  ".join(self._startup_warnings),
+                               text_color=ACCENT if invalid else MUTED)
+        if self.tasks:
+            self.empty.pack_forget()
+            self._badge()
+            if any(t.state == "queued" for t in self.tasks):
+                self._show("dl")
 
     def remove_task(self, t):
         if t.row:
@@ -870,6 +1087,16 @@ class App(ctk.CTk):
         if not self.tasks:
             self.empty.pack(pady=80)
         self._badge()
+        self._save_queue()
+
+    def retry_task(self, t):
+        if t.state != "error":
+            return
+        t.cancel = False
+        t.err = ""
+        t.row.set("queued", "Na fila para nova tentativa")
+        self._save_queue()
+        self._pump()
 
     def _clear_done(self):
         for t in [t for t in self.tasks if t.state in ("done", "cancelled", "error")]:
@@ -878,15 +1105,26 @@ class App(ctk.CTk):
     def _cancel_all(self):
         for t in self.tasks:
             if t.state in ("queued", "running"):
-                t.cancel = True
-                if t.state == "queued":
-                    self.msgq.put(("tstate", t.id, "cancelled", "Cancelado"))
+                self.cancel_task(t)
+
+    def cancel_task(self, t):
+        if t.state == "queued":
+            t.cancel = True
+            t.row.set("cancelled", "Cancelado")
+            self._badge()
+            self._save_queue()
+        elif t.state == "running" and not t.cancel:
+            t.cancel = True
+            t.row.status.configure(text="A cancelar…", text_color=MUTED)
+            t.row.btn.configure(text="A cancelar…", state="disabled")
 
     def _badge(self):
         n = sum(1 for t in self.tasks if t.state in ("queued", "running"))
         self.nav["dl"].configure(text="☰   Downloads" + (f"  ({n})" if n else ""))
 
     def _pump(self):
+        if not self.yt:       # o motor ainda está a carregar
+            return
         try:
             limit = int(self.par.get())
         except ValueError:
@@ -902,48 +1140,77 @@ class App(ctk.CTk):
                 running += 1
 
     # ------------------------------------------------------------ trabalho ---
-    def _aria_monitor(self, t, port, stop, ns):
-        """Lê o progresso do aria2c via JSON-RPC local (o yt-dlp não o reporta)."""
-        body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": "aria2.tellActive",
-                           "params": [["completedLength", "totalLength", "downloadSpeed", "files"]]}).encode()
+    def _aria_monitor(self, t, port, secret, stop, attempt):
+        """Calcula o progresso agregado em bytes, incluindo transferências concluídas."""
         url = f"http://127.0.0.1:{port}/jsonrpc"
-        key, sidx = None, 0
+        token = f"token:{secret}"
+        keys = ["gid", "status", "completedLength", "totalLength", "downloadSpeed"]
+        downloads = {}
+
+        def rpc(method, params):
+            body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": method,
+                               "params": params}).encode()
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=2) as response:
+                return json.loads(response.read().decode()).get("result") or []
+
         while not stop.wait(0.35):
             if t.cancel:
-                self._kill_aria(port)
-                return
+                self._kill_aria(port, secret)
+                continue
             try:
-                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=2) as r:
-                    res = json.loads(r.read().decode()).get("result") or []
+                active = rpc("aria2.tellActive", [token, keys])
+                stopped = rpc("aria2.tellStopped", [token, 0, 100, keys])
             except Exception:
                 continue
-            if not res:
+            speed = 0
+            for item in active:
+                gid = item.get("gid")
+                if gid:
+                    downloads[gid] = (int(item.get("completedLength") or 0),
+                                      int(item.get("totalLength") or 0))
+                speed += int(item.get("downloadSpeed") or 0)
+            for item in stopped:
+                if item.get("status") == "complete" and item.get("gid"):
+                    downloads[item["gid"]] = (int(item.get("completedLength") or 0),
+                                              int(item.get("totalLength") or 0))
+            got = sum(completed for completed, _ in downloads.values())
+            total = sum(size for _, size in downloads.values())
+            frac = min(got / total, 1.0) if total else None
+            if frac == 1.0:
                 continue
-            d = res[0]
-            fk = (d.get("files") or [{}])[0].get("path")
-            if fk != key:
-                if key is not None:
-                    sidx += 1
-                key = fk
-            got, tot, spd = int(d["completedLength"]), int(d["totalLength"]), int(d["downloadSpeed"])
-            pct = got / tot if tot else 0
-            eta = (tot - got) / spd if spd else None
-            self.msgq.put(("tprog", t.id, min((sidx + pct) / ns, 1.0), spd, eta, got, tot, sidx, ns))
+            eta = (total - got) / speed if total and speed else None
+            self.msgq.put(("tprog", t.id, attempt, frac, speed, eta, got, total or None))
 
-    def _kill_aria(self, port):
+    def _kill_aria(self, port, secret):
         try:
-            body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": "aria2.forceShutdown"}).encode()
+            body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": "aria2.forceShutdown",
+                               "params": [f"token:{secret}"]}).encode()
             urllib.request.urlopen(urllib.request.Request(
                 f"http://127.0.0.1:{port}/jsonrpc", data=body, headers={"Content-Type": "application/json"}), timeout=2)
         except Exception:
             pass
 
+    @staticmethod
+    def _rpc_of(args):
+        """(porta, palavra-passe) do aria2c presentes nos argumentos, ou None."""
+        m = re.search(r"--rpc-listen-port=(\d+).*?--rpc-secret=(\w+)", " ".join(args))
+        return (int(m.group(1)), m.group(2)) if m else None
+
     def _run_task(self, t):
         yt, put = self.yt, self.msgq.put
         attempts = [t.args] + ([t.args_fb] if t.args_fb and t.args_fb != t.args else [])
         for ai, args in enumerate(attempts):
-            st = {"sidx": 0, "key": None, "last": 0.0}
+            if t.cancel:
+                put(("tstate", t.id, "cancelled", "Cancelado"))
+                return
+            t.progress_attempt += 1
+            attempt = t.progress_attempt
+            if ai:
+                put(("tprog_reset", t.id, attempt))
+            t.err = ""
+            st = {"last": 0.0, "formats": None, "file_indices": {}, "used_indices": set(), "files": {}}
+            rpc = self._rpc_of(args)
 
             class Log:
                 def debug(s, m):
@@ -963,25 +1230,47 @@ class App(ctk.CTk):
             def hook(d, st=st):
                 if t.cancel:
                     raise yt.utils.DownloadCancelled()
-                if d["status"] != "downloading":
+                status = d.get("status")
+                if status not in ("downloading", "finished"):
                     return
                 now = time.monotonic()
-                if now - st["last"] < 0.2:
+                if status != "finished" and now - st["last"] < 0.2:
                     return
                 st["last"] = now
                 info = d.get("info_dict") or {}
-                if d.get("filename") != st["key"]:
-                    if st["key"] is not None:
-                        st["sidx"] += 1
-                    st["key"] = d.get("filename")
-                ns = len(info.get("requested_formats") or []) or 1
-                tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-                pct = (d.get("downloaded_bytes") or 0) / tot if tot else 0
-                frac = min((st["sidx"] + pct) / ns, 1.0)
-                put(("tprog", t.id, frac, d.get("speed"), d.get("eta"), d.get("downloaded_bytes"), tot,
-                     st["sidx"], ns))
+                if st["formats"] is None:
+                    st["formats"] = info.get("requested_formats") or [info]
+                    st["files"] = {
+                        index: [0, fmt.get("filesize") or fmt.get("filesize_approx")]
+                        for index, fmt in enumerate(st["formats"])
+                    }
+                name = d.get("filename") or info.get("format_id") or "download"
+                if name not in st["file_indices"]:
+                    format_id = info.get("format_id")
+                    index = next((i for i, fmt in enumerate(st["formats"])
+                                  if fmt.get("format_id") == format_id and i not in st["used_indices"]), None)
+                    if index is None:
+                        index = next((i for i in range(len(st["formats"]))
+                                      if i not in st["used_indices"]), len(st["formats"]))
+                    st["file_indices"][name] = index
+                    st["used_indices"].add(index)
+                    st["files"].setdefault(index, [0, None])
+                index = st["file_indices"][name]
+                downloaded = int(d.get("downloaded_bytes") or 0)
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or st["files"][index][1]
+                if status == "finished":
+                    total = total or downloaded
+                    downloaded = total or downloaded
+                st["files"][index] = [downloaded, total]
+
+                expected_total = len(st["formats"])
+                frac, got, total_bytes = weighted_progress(st["files"], expected_total)
+                if not rpc:
+                    put(("tprog", t.id, attempt, frac, d.get("speed"), d.get("eta"), got, total_bytes))
 
             def pp(d):
+                if t.cancel:
+                    raise yt.utils.DownloadCancelled()
                 if d["status"] == "started":
                     n = d.get("postprocessor", "")
                     txt = "A juntar vídeo e áudio…" if "Merg" in n else \
@@ -989,11 +1278,8 @@ class App(ctk.CTk):
                     put(("tstage", t.id, txt))
 
             stop = threading.Event()
-            m = re.search(r"--rpc-listen-port=(\d+)", " ".join(args))
-            if m:
-                ns = 2 if "--merge-output-format" in args else 1
-                threading.Thread(target=self._aria_monitor, args=(t, int(m.group(1)), stop, ns),
-                                 daemon=True).start()
+            if rpc:
+                threading.Thread(target=self._aria_monitor, args=(t, *rpc, stop, attempt), daemon=True).start()
             try:
                 opts = yt.parse_options(args).ydl_opts
                 opts.update(quiet=True, noprogress=True, logger=Log(), progress_hooks=[hook],
@@ -1014,6 +1300,8 @@ class App(ctk.CTk):
             if rc == 0:
                 put(("tstate", t.id, "done", "✔ Concluído"))
                 return
+            if not t.err:
+                t.err = f"O yt-dlp terminou com o código {rc} sem fornecer detalhes."
             if ai + 1 < len(attempts):
                 put(("log", f"[{short(t.title, 30)}] A repetir com o downloader normal…"))
         put(("tstate", t.id, "error", "Erro: " + short(t.err or "falha no download", 90)))
@@ -1031,7 +1319,7 @@ class App(ctk.CTk):
                 m = self.msgq.get_nowait()
                 k = m[0]
                 if k == "engine":
-                    js = self._js_runtimes()
+                    js = [name for name, _ in js_runtimes()]
                     self.eng_info.configure(text=f"Motor yt-dlp {m[1]}  ·  ffmpeg {'✔' if self.ffmpeg else '✘'}  ·  "
                                                  f"aria2c {'✔' if self.aria else '✘'}  ·  JavaScript: "
                                                  f"{', '.join(js) if js else 'nenhum (instale Node.js ou Deno para qualidades máximas)'}")
@@ -1060,27 +1348,35 @@ class App(ctk.CTk):
                     except Exception:
                         pass
                 elif k == "tprog":
-                    _, tid, frac, speed, eta, got, tot, sidx, ns = m
+                    _, tid, attempt, frac, speed, eta, got, tot = m
                     t = self._task(tid)
-                    if t and t.row and t.state == "running":
-                        what = ("vídeo" if sidx == 0 else "áudio") if ns > 1 else "ficheiro"
-                        bits = [f"A baixar {what}  {frac * 100:.0f}%"]
+                    if t and t.row and t.state == "running" and not t.cancel \
+                            and t.progress_attempt == attempt:
+                        bits = [f"A baixar {frac * 100:.0f}%" if frac is not None else "A baixar"]
                         if speed:
                             bits.append(fmt_speed(speed))
                         if got and tot:
                             bits.append(f"{fmt_size(got)} / {fmt_size(tot)}")
+                        elif got:
+                            bits.append(fmt_size(got))
                         if eta is not None:
                             bits.append(f"faltam {fmt_time(eta)}")
                         t.row.set("running", "  ·  ".join(bits), frac)
+                elif k == "tprog_reset":
+                    t = self._task(m[1])
+                    if t and t.row and t.state == "running" and not t.cancel \
+                            and t.progress_attempt == m[2]:
+                        t.row.set("running", "A tentar com o downloader alternativo…")
                 elif k == "tstage":
                     t = self._task(m[1])
-                    if t and t.row and t.state == "running":
-                        t.row.set("running", m[2], 1.0)
+                    if t and t.row and t.state == "running" and not t.cancel:
+                        t.row.set("running", m[2])
                 elif k == "tstate":
                     t = self._task(m[1])
                     if t and t.row:
                         t.row.set(m[2], m[3])
                         self._badge()
+                        self._save_queue()
                         self._pump()
         except queue.Empty:
             pass
@@ -1089,10 +1385,21 @@ class App(ctk.CTk):
 
     def _on_close(self):
         active = [t for t in self.tasks if t.state in ("queued", "running")]
-        if active and not messagebox.askyesno(APP_NAME, f"Há {len(active)} download(s) em curso. Sair e cancelar?"):
+        if active and not messagebox.askyesno(
+                APP_NAME, f"Há {len(active)} download(s) por terminar. "
+                          "Serão retomados quando voltar a abrir o app.\n\nSair?"):
             return
+        if active and not self._save_queue() and not messagebox.askyesno(
+                APP_NAME, "A fila não pôde ser guardada. Os downloads ativos não serão retomados "
+                          "ao reabrir o app.\n\nSair mesmo assim?"):
+            return
+        running = [t for t in self.tasks if t.state == "running"]
         for t in self.tasks:
             t.cancel = True
+        for t in running:
+            rpc = self._rpc_of(t.args)
+            if rpc:
+                self._kill_aria(*rpc)
         self._save_state()
         self.destroy()
         os._exit(0)
@@ -1107,11 +1414,14 @@ if __name__ == "__main__" and "--selftest" in sys.argv:
         out.append("yt-dlp " + yt_dlp.version.__version__)
         out.append("ffmpeg " + (find_tool("ffmpeg") or "NAO ENCONTRADO"))
         out.append("aria2c " + (find_tool("aria2c") or "NAO ENCONTRADO"))
-        o = yt_dlp.parse_options(["--no-playlist"]).ydl_opts
+        out.append("deno " + (find_tool("deno") or "NAO ENCONTRADO"))
+        js = [a for _, runtime in js_runtimes() for a in ("--js-runtimes", runtime)]
+        o = yt_dlp.parse_options(["--no-playlist"] + js).ydl_opts
         o.update(quiet=True, skip_download=True)
         with yt_dlp.YoutubeDL(o) as y:
             d = y.extract_info(sys.argv[sys.argv.index("--selftest") + 1], download=False)
         out.append("titulo: " + str(d.get("title")))
+        out.append("altura maxima: " + str(max((f.get("height") or 0) for f in d.get("formats", []))))
     except Exception as e:
         out.append("ERRO: " + repr(e))
     open(os.path.join(CFG_DIR, "selftest.txt"), "w", encoding="utf-8").write("\n".join(out))

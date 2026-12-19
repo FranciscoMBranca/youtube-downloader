@@ -23,6 +23,7 @@ jobs:
     env:
       FFMPEG_VERSION: "9.0.2"
       ARIA2_VERSION: "1.37.0"
+      DENO_VERSION: "2.9.9"
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +42,7 @@ jobs:
       - name: Instalar dependências Python
         run: pip install -r requirements.txt
 
-      - name: Obter ffmpeg e aria2c (pasta bin)
+      - name: Obter ffmpeg, aria2c e Deno (pasta bin)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force bin, tmp | Out-Null
@@ -53,6 +54,10 @@ jobs:
           Invoke-WebRequest $ar -OutFile tmp\aria2.zip
           Expand-Archive tmp\aria2.zip tmp\aria2
           Copy-Item (Get-ChildItem tmp\aria2 -Recurse -Filter aria2c.exe | Select-Object -First 1).FullName bin\aria2c.exe
+          $de = "https://github.com/denoland/deno/releases/download/v$env:DENO_VERSION/deno-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest $de -OutFile tmp\deno.zip
+          Expand-Archive tmp\deno.zip tmp\deno
+          Copy-Item tmp\deno\deno.exe bin\deno.exe
           Get-ChildItem bin | Select-Object Name, Length
 
       - name: Gerar o app (PyInstaller)

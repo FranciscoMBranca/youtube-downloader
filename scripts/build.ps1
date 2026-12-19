@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
-if (-not (Test-Path "bin\ffmpeg.exe") -or -not (Test-Path "bin\aria2c.exe")) { & "$PSScriptRoot\setup_bin.ps1" }
+if (@("ffmpeg", "aria2c", "deno") | Where-Object { -not (Test-Path "bin\$_.exe") }) { & "$PSScriptRoot\setup_bin.ps1" }
 if (-not (Test-Path "app.ico")) { python make_icon.py }
 
 python -m PyInstaller --noconfirm --clean --onedir --windowed --name "YT Downloader" `

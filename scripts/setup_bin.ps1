@@ -1,4 +1,4 @@
-# Obtém ffmpeg (essentials) e aria2c via winget e copia para ..\bin
+# Obtém ffmpeg (essentials), aria2c e Deno via winget e copia para ..\bin
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $bin = Join-Path $root "bin"
@@ -18,3 +18,4 @@ function Get-Tool($pattern, $exe, $id) {
 
 Get-Tool "Gyan.FFmpeg.Essentials*" "ffmpeg.exe" "Gyan.FFmpeg.Essentials"
 Get-Tool "aria2.aria2*" "aria2c.exe" "aria2.aria2"
+Get-Tool "DenoLand.Deno*" "deno.exe" "DenoLand.Deno"
