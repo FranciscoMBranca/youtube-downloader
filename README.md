@@ -1,63 +1,86 @@
 # YT Downloader
 
-App desktop (Windows) para baixar vídeos, áudio e playlists do YouTube em alta qualidade.
+[English](README.md) | [Português](README.pt.md)
 
-- Pré-visualização do vídeo/playlist (miniatura, duração, tamanho estimado, lista de vídeos com seleção)
-- Download repartido (várias ligações por ficheiro, via `aria2c`)
-- Vários downloads em simultâneo, com fila e progresso por ficheiro
-- Vídeo até 8K, ou só áudio (MP3, M4A, OPUS, FLAC, WAV)
-- Interface moderna em CustomTkinter
-- Tudo incluído: `yt-dlp` (embutido), `ffmpeg` e `aria2c` (pasta `bin`)
+[![Latest release](https://img.shields.io/github/v/release/FranciscoMBranca/youtube-downloader?label=release&color=ef4444)](https://github.com/FranciscoMBranca/youtube-downloader/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/FranciscoMBranca/youtube-downloader/total?color=22c55e)](https://github.com/FranciscoMBranca/youtube-downloader/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/FranciscoMBranca/youtube-downloader/release.yml?label=build)](https://github.com/FranciscoMBranca/youtube-downloader/actions)
 
-Criado por [**Francisco Brança**](https://github.com/FranciscoMBranca)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![CustomTkinter](https://img.shields.io/badge/CustomTkinter-desktop%20UI-1f6feb)
+![yt-dlp](https://img.shields.io/badge/yt--dlp-download%20engine-ff0000)
+![Pillow](https://img.shields.io/badge/Pillow-image%20processing-70b7e5)
+![FFmpeg](https://img.shields.io/badge/FFmpeg-media%20processing-007808?logo=ffmpeg&logoColor=white)
+![aria2](https://img.shields.io/badge/aria2-multi--connection%20downloads-b31b1b)
+![Deno](https://img.shields.io/badge/Deno-JavaScript%20runtime-000000?logo=deno&logoColor=white)
+![PyInstaller](https://img.shields.io/badge/PyInstaller-packaging-3572A5)
+![Inno Setup](https://img.shields.io/badge/Inno%20Setup-installer-264b77)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-release%20workflow-2088FF?logo=githubactions&logoColor=white)
+![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)
 
-## Executar a partir do código
+A Windows desktop app for downloading YouTube videos, audio, and playlists.
+
+- Preview video and playlist details, thumbnails, durations, and estimated sizes
+- Select individual videos from a playlist
+- Download multiple items concurrently with per-file progress
+- Resume unfinished downloads after restarting the app
+- Retry failed downloads and inspect their error details
+- Prevent duplicate items in the queue; optionally skip previously downloaded videos
+- Download video at the best available quality, or extract audio as MP3, M4A, OPUS, FLAC, or WAV
+- Built with CustomTkinter; includes yt-dlp, FFmpeg, aria2, and Deno in the `bin` folder
+
+Created by [**Francisco Brança**](https://github.com/FranciscoMBranca).
+
+## Run from source
 
 ```powershell
 pip install -r requirements.txt
-.\scripts\setup_bin.ps1      # obtém ffmpeg e aria2c para a pasta bin (via winget)
+.\scripts\setup_bin.ps1      # downloads FFmpeg, aria2, and Deno to bin (via winget)
 python yt_downloader.py
 ```
 
-Para qualidades máximas no YouTube, o `yt-dlp` precisa de um runtime JavaScript no PC (Deno, Node.js ou Bun).
+The bundled Deno runtime enables yt-dlp's JavaScript support for higher-quality YouTube formats.
 
-## Gerar o .exe e o instalador
+## Build the executable and installer
 
 ```powershell
 .\scripts\build.ps1
 ```
 
-Resultado: `dist\YT Downloader\` (app portátil) e `installer\YT_Downloader_Setup.exe`
-(requer o Inno Setup 6: `winget install JRSoftware.InnoSetup`).
+The build produces a portable app in `dist\YT Downloader\` and an installer at
+`installer\YT_Downloader_Setup.exe`. Inno Setup 6 is required:
+`winget install JRSoftware.InnoSetup`.
 
-Notas:
-- O Windows não carrega algumas DLLs de caminhos muito longos. O `build.ps1` compila o instalador a
-  partir de uma pasta temporária curta; execute o `.exe` a partir de um caminho curto.
-- A pasta `bin` não vai para o Git (ficheiros grandes). Recrie-a com `scripts\setup_bin.ps1`.
+Notes:
+- Windows has limitations with DLLs in very long paths. The build script creates the installer from a
+  short temporary path; install or run the app from a short path if you encounter startup issues.
+- The `bin` folder is not stored in Git because it contains large binaries. Recreate it with
+  `scripts\setup_bin.ps1`.
 
-## Estrutura
+## Project files
 
-| Ficheiro | Função |
+| File | Purpose |
 |---|---|
-| `yt_downloader.py` | Aplicação completa |
-| `make_icon.py` | Gera o `app.ico` |
-| `installer.iss` | Script do instalador (Inno Setup) |
-| `scripts/setup_bin.ps1` | Copia `ffmpeg.exe` e `aria2c.exe` para `bin` |
-| `scripts/build.ps1` | PyInstaller + instalador |
+| `README.pt.md` | Portuguese translation |
+| `yt_downloader.py` | Desktop application |
+| `make_icon.py` | Generates `app.ico` |
+| `installer.iss` | Inno Setup installer definition |
+| `scripts/setup_bin.ps1` | Downloads FFmpeg, aria2, and Deno into `bin` |
+| `scripts/build.ps1` | Builds the app with PyInstaller and creates the installer |
 
 ## Download
 
-Instalador para Windows: [Releases](https://github.com/FranciscoMBranca/youtube-downloader/releases/latest)
-(ou direto: `https://github.com/FranciscoMBranca/youtube-downloader/releases/latest/download/YT_Downloader_Setup.exe`).
+Get the Windows installer from [GitHub Releases](https://github.com/FranciscoMBranca/youtube-downloader/releases/latest).
 
-## Releases automáticas (GitHub Actions)
+## Automated releases
 
-O workflow `.github/workflows/release.yml` compila o app, gera o instalador e publica a release:
+The `.github/workflows/release.yml` workflow builds the app and installer when a `v*` tag is pushed.
+To create a release from PowerShell:
 
 ```powershell
 git tag v1.0.1
 git push origin v1.0.1
 ```
 
-Também pode correr manualmente em **Actions → Release → Run workflow** (por defeito só gera o instalador
-como artefacto, sem publicar; marque «publish» para criar a release).
+You can also run the workflow from **Actions → Release → Run workflow**. Manual runs create a build
+artifact by default; enable **publish** to create a GitHub Release.
