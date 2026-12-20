@@ -26,6 +26,7 @@ Aplicação de ambiente de trabalho para Windows que permite descarregar vídeos
 - Retoma dos downloads por terminar após reabrir a aplicação
 - Nova tentativa de downloads com falha e consulta dos detalhes do erro
 - Evita duplicados na fila; permite ignorar vídeos já descarregados
+- Usa primeiro o downloader normal em ficheiros estimados abaixo de 16 MiB; reserva o aria2 para ficheiros maiores ou sem estimativa
 - Vídeo na melhor qualidade disponível ou extração de áudio em MP3, M4A, OPUS, FLAC ou WAV
 - Desenvolvida com CustomTkinter; inclui yt-dlp, FFmpeg, aria2 e Deno na pasta `bin`
 

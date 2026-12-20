@@ -61,6 +61,7 @@ VIDEO_FORMATS = ["mp4", "mkv", "webm"]
 AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"]
 AUDIO_QUALITIES = {"Melhor": "0", "320 kbps": "320K", "192 kbps": "192K", "128 kbps": "128K"}
 BROWSERS = ["Nenhum", "chrome", "edge", "firefox", "brave", "opera"]
+ARIA2_MIN_SIZE = 16 * 1024 * 1024
 
 SIDEBAR = "#0a0a0d"
 BG = "#101014"
@@ -845,8 +846,14 @@ class App(ctk.CTk):
                 data = fetch_bytes(url)
                 self.msgq.put(("thumb", key, data, size, label))
             except Exception:
-                pass
+                self.msgq.put(("thumb_err", size, label))
         self.pool.submit(work)
+
+    def _thumbnail_failed(self, size, label):
+        if label is not None and label.winfo_exists():
+            label.configure(image=None,
+                            text="▶" if size[0] <= 100 else "Miniatura indisponível",
+                            text_color=DIM)
 
     # estimativa de tamanho
     def _update_est(self):
@@ -994,6 +1001,7 @@ class App(ctk.CTk):
             if not append_if_new({
                 "url": r["url"], "title": r["title"], "outdir": self.outdir, "base": self.outdir,
                 "tmpl": "%(title)s [%(id)s].%(ext)s", "archive": self.v_archive.get(), "snap": snap,
+                "estimated_size": self._estimate(r) or None,
                 "video_id": r.get("video_id"), "extractor": r.get("extractor"),
                 "thumb_key": r["url"], "thumb_url": r.get("thumb")}):
                 duplicates += 1
@@ -1017,8 +1025,12 @@ class App(ctk.CTk):
         self._pump()
 
     def _make_task(self, spec):
+        estimated_size = spec.get("estimated_size")
+        small_file = (isinstance(estimated_size, (int, float))
+                      and 0 <= estimated_size < ARIA2_MIN_SIZE)
+        first_fast = not small_file
         build = [self.build_args(spec["snap"], spec["outdir"], spec["tmpl"], spec["archive"], fast,
-                                 spec["base"]) for fast in (True, False)]
+                                 spec["base"]) for fast in (first_fast, not first_fast)]
         return Task(spec, *build)
 
     def _save_queue(self):
@@ -1284,6 +1296,7 @@ class App(ctk.CTk):
                 opts = yt.parse_options(args).ydl_opts
                 opts.update(quiet=True, noprogress=True, logger=Log(), progress_hooks=[hook],
                             postprocessor_hooks=[pp])
+                put(("tstage", t.id, "A preparar o download…"))
                 with yt.YoutubeDL(opts) as ydl:
                     rc = ydl.download([t.url])
                 stop.set()
@@ -1303,7 +1316,7 @@ class App(ctk.CTk):
             if not t.err:
                 t.err = f"O yt-dlp terminou com o código {rc} sem fornecer detalhes."
             if ai + 1 < len(attempts):
-                put(("log", f"[{short(t.title, 30)}] A repetir com o downloader normal…"))
+                put(("log", f"[{short(t.title, 30)}] A repetir com o downloader alternativo…"))
         put(("tstate", t.id, "error", "Erro: " + short(t.err or "falha no download", 90)))
 
     # --------------------------------------------------------- mensagens -----
@@ -1346,7 +1359,10 @@ class App(ctk.CTk):
                         if label is not None and label.winfo_exists():
                             label.configure(image=ci, text="")
                     except Exception:
-                        pass
+                        self._thumbnail_failed(size, label)
+                elif k == "thumb_err":
+                    _, size, label = m
+                    self._thumbnail_failed(size, label)
                 elif k == "tprog":
                     _, tid, attempt, frac, speed, eta, got, tot = m
                     t = self._task(tid)

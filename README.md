@@ -26,6 +26,7 @@ A Windows desktop app for downloading YouTube videos, audio, and playlists.
 - Resume unfinished downloads after restarting the app
 - Retry failed downloads and inspect their error details
 - Prevent duplicate items in the queue; optionally skip previously downloaded videos
+- Use the standard downloader first for estimated files under 16 MiB; reserve aria2 for larger or unknown files
 - Download video at the best available quality, or extract audio as MP3, M4A, OPUS, FLAC, or WAV
 - Built with CustomTkinter; includes yt-dlp, FFmpeg, aria2, and Deno in the `bin` folder
 
