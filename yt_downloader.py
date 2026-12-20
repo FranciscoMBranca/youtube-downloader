@@ -62,6 +62,7 @@ AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"]
 AUDIO_QUALITIES = {"Melhor": "0", "320 kbps": "320K", "192 kbps": "192K", "128 kbps": "128K"}
 BROWSERS = ["Nenhum", "chrome", "edge", "firefox", "brave", "opera"]
 ARIA2_MIN_SIZE = 16 * 1024 * 1024
+DOWNLOAD_INFO_TTL = 5 * 60
 
 SIDEBAR = "#0a0a0d"
 BG = "#101014"
@@ -235,12 +236,14 @@ def fetch_bytes(url, timeout=15):
 class Task:
     _n = 0
 
-    def __init__(self, spec, args, args_fb):
+    def __init__(self, spec, args, args_fb, download_info=None):
         Task._n += 1
         self.id = Task._n
         self.spec = spec           # o que é preciso para recriar a tarefa noutra sessão
         self.url, self.title = spec["url"], spec["title"]
         self.args, self.args_fb = args, args_fb
+        self.download_info = download_info
+        self.download_info_time = time.monotonic() if download_info else 0
         self.outdir = spec["outdir"]
         self.thumb_key = spec.get("thumb_key")
         self.state = "queued"      # queued | running | done | error | cancelled
@@ -773,6 +776,7 @@ class App(ctk.CTk):
                                    "ac": f.get("acodec") not in (None, "none"),
                                    "sz": f.get("filesize") or f.get("filesize_approx"), "tbr": f.get("tbr")})
                     res.update(is_pl=False, fmts=fm, maxh=max([f["h"] for f in fm if f["h"]] or [0]))
+                    res["_download_info"] = d
                 self.msgq.put(("analysis", gen, res))
             except Exception as e:
                 self.msgq.put(("analysis_err", gen, str(e).replace("ERROR: ", "").splitlines()[0][:200]))
@@ -975,12 +979,12 @@ class App(ctk.CTk):
         }
         duplicates = 0
 
-        def append_if_new(spec):
+        def append_if_new(spec, download_info=None):
             key = video_key(spec["url"], spec.get("video_id"), spec.get("extractor"))
             if key in known:
                 return False
             known.add(key)
-            new.append(self._make_task(spec))
+            new.append(self._make_task(spec, download_info))
             return True
 
         if r["is_pl"]:
@@ -1003,7 +1007,8 @@ class App(ctk.CTk):
                 "tmpl": "%(title)s [%(id)s].%(ext)s", "archive": self.v_archive.get(), "snap": snap,
                 "estimated_size": self._estimate(r) or None,
                 "video_id": r.get("video_id"), "extractor": r.get("extractor"),
-                "thumb_key": r["url"], "thumb_url": r.get("thumb")}):
+                "thumb_key": r["url"], "thumb_url": r.get("thumb")},
+                    r.get("_download_info")):
                 duplicates += 1
         if not new:
             message = ("Todos os vídeos selecionados já constam na fila de downloads."
@@ -1024,14 +1029,14 @@ class App(ctk.CTk):
         self._show("dl")
         self._pump()
 
-    def _make_task(self, spec):
+    def _make_task(self, spec, download_info=None):
         estimated_size = spec.get("estimated_size")
         small_file = (isinstance(estimated_size, (int, float))
                       and 0 <= estimated_size < ARIA2_MIN_SIZE)
         first_fast = not small_file
         build = [self.build_args(spec["snap"], spec["outdir"], spec["tmpl"], spec["archive"], fast,
                                  spec["base"]) for fast in (first_fast, not first_fast)]
-        return Task(spec, *build)
+        return Task(spec, *build, download_info)
 
     def _save_queue(self):
         try:
@@ -1298,7 +1303,18 @@ class App(ctk.CTk):
                             postprocessor_hooks=[pp])
                 put(("tstage", t.id, "A preparar o download…"))
                 with yt.YoutubeDL(opts) as ydl:
-                    rc = ydl.download([t.url])
+                    info = t.download_info
+                    t.download_info = None
+                    if info is not None and time.monotonic() - t.download_info_time < DOWNLOAD_INFO_TTL:
+                        try:
+                            ydl.process_ie_result(info, download=True)
+                            rc = 0
+                        except yt.utils.DownloadError:
+                            t.err = ""
+                            put(("log", f"[{short(t.title, 30)}] A atualizar informações do vídeo…"))
+                            rc = ydl.download([t.url])
+                    else:
+                        rc = ydl.download([t.url])
                 stop.set()
             except Exception as e:
                 stop.set()

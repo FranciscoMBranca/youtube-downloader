@@ -1,6 +1,7 @@
 import queue
-from types import SimpleNamespace
+import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yt_downloader
@@ -30,6 +31,10 @@ class _ThumbnailLoader:
 
 
 class _FakeYoutubeDL:
+    download_calls = []
+    process_calls = []
+    process_error = None
+
     def __init__(self, options):
         self.options = options
 
@@ -40,10 +45,19 @@ class _FakeYoutubeDL:
         return False
 
     def download(self, urls):
+        self.download_calls.append(urls)
         return 0
+
+    def process_ie_result(self, info, download):
+        self.process_calls.append((info, download))
+        if self.process_error:
+            raise self.process_error
+        return info
 
 
 class _FakeYt:
+    utils = SimpleNamespace(DownloadError=RuntimeError)
+
     @staticmethod
     def parse_options(args):
         return SimpleNamespace(ydl_opts={})
@@ -68,6 +82,11 @@ class _Label:
 
 
 class DownloadPolicyTests(unittest.TestCase):
+    def setUp(self):
+        _FakeYoutubeDL.download_calls.clear()
+        _FakeYoutubeDL.process_calls.clear()
+        _FakeYoutubeDL.process_error = None
+
     def _task(self, estimated_size):
         spec = {
             "url": "https://example.com/video",
@@ -136,6 +155,52 @@ class DownloadPolicyTests(unittest.TestCase):
         messages = list(runner.msgq.queue)
         self.assertIn(("tstage", task.id, "A preparar o download…"), messages)
         self.assertEqual(next(m[2] for m in messages if m[0] == "tstate"), "done")
+
+    def test_fresh_preview_metadata_skips_repeated_extraction(self):
+        runner = _DownloadRunner()
+        info = {"id": "cached"}
+        task = yt_downloader.Task(
+            {"url": "https://example.com/video", "title": "test", "outdir": "."},
+            ["primary"],
+            [],
+            info,
+        )
+
+        yt_downloader.App._run_task(runner, task)
+
+        self.assertEqual(_FakeYoutubeDL.process_calls, [(info, True)])
+        self.assertEqual(_FakeYoutubeDL.download_calls, [])
+
+    def test_expired_preview_metadata_is_fetched_again(self):
+        runner = _DownloadRunner()
+        task = yt_downloader.Task(
+            {"url": "https://example.com/video", "title": "test", "outdir": "."},
+            ["primary"],
+            [],
+            {"id": "expired"},
+        )
+        task.download_info_time = time.monotonic() - yt_downloader.DOWNLOAD_INFO_TTL - 1
+
+        yt_downloader.App._run_task(runner, task)
+
+        self.assertEqual(_FakeYoutubeDL.process_calls, [])
+        self.assertEqual(_FakeYoutubeDL.download_calls, [["https://example.com/video"]])
+
+    def test_stale_preview_urls_trigger_fresh_extraction(self):
+        runner = _DownloadRunner()
+        info = {"id": "stale"}
+        task = yt_downloader.Task(
+            {"url": "https://example.com/video", "title": "test", "outdir": "."},
+            ["primary"],
+            [],
+            info,
+        )
+        _FakeYoutubeDL.process_error = RuntimeError("expired URL")
+
+        yt_downloader.App._run_task(runner, task)
+
+        self.assertEqual(_FakeYoutubeDL.process_calls, [(info, True)])
+        self.assertEqual(_FakeYoutubeDL.download_calls, [["https://example.com/video"]])
 
 
 if __name__ == "__main__":
